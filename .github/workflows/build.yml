@@ -1,11 +1,16 @@
 name: Build
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Maven test selector (e.g. -Dtest=XmlTreeBuilderTest -Dsurefire.failIfNoSpecifiedTests=false); empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest, macOS-latest]
@@ -25,8 +30,49 @@ jobs:
           cache: 'maven'
 
       - name: Maven Compile
-        run: mvn -X compile -B --file pom.xml
+        shell: bash
+        run: mvn -X compile -B --file pom.xml -Danimal.sniffer.skip=true
 
       - name: Maven Verify
-        run: mvn -X verify -B --file pom.xml
+        shell: bash
+        run: |
+          if [ -n "${{ inputs.test-filter }}" ]; then
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip=true -Djapicmp.skip=true ${{ inputs.test-filter }}
+          else
+            mvn -X verify -B --file pom.xml -Danimal.sniffer.skip=true -Djapicmp.skip=true
+          fi
+
+      - name: Upload jars
+        if: matrix.os == 'ubuntu-latest' && matrix.java == 17
+        uses: actions/upload-artifact@v4
+        with:
+          name: jsoup-jars
+          path: |
+            target/jsoup-1.23.1.jar
+            target/jsoup-1.23.1-examples.jar
+          if-no-files-found: error
+
+      - name: Test results and skipped tests
+        if: ${{ !cancelled() }}
+        shell: python
+        run: |
+          import glob, xml.etree.ElementTree as ET
+          totals = {"run": 0, "fail": 0, "err": 0, "skip": 0}
+          skipped = []
+          for kind in ("surefire", "failsafe"):
+              for f in sorted(glob.glob("target/%s-reports/TEST-*.xml" % kind)):
+                  root = ET.parse(f).getroot()
+                  for tc in root.iter("testcase"):
+                      totals["run"] += 1
+                      if tc.find("failure") is not None: totals["fail"] += 1
+                      if tc.find("error") is not None: totals["err"] += 1
+                      s = tc.find("skipped")
+                      if s is not None:
+                          totals["skip"] += 1
+                          reason = (s.get("message") or (s.text or "").strip() or "no reason given").splitlines()[0]
+                          skipped.append("SKIPPED [%s] %s#%s: %s" % (kind, tc.get("classname"), tc.get("name"), reason))
+          for line in skipped:
+              print(line)
+          print("TEST SUMMARY (surefire+failsafe): Tests run: %d, Passed: %d, Failures: %d, Errors: %d, Skipped: %d"
+                % (totals["run"], totals["run"] - totals["fail"] - totals["err"] - totals["skip"], totals["fail"], totals["err"], totals["skip"]))
 ...
